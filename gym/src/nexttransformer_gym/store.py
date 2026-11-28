@@ -10,10 +10,9 @@ from .common import canonical, new_id, require
 
 
 class Store:
-    def __init__(self, path, timeout=300):
+    def __init__(self, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
-        self.timeout = timeout
         self._lock = threading.Lock()
         with self.transaction() as db:
             db.executescript("""
@@ -25,17 +24,10 @@ class Store:
             """)
 
     @contextlib.contextmanager
-    def read(self):
-        db = sqlite3.connect(self.path, timeout=self.timeout)
-        try:
-            yield db
-        finally:
-            db.close()
-
-    @contextlib.contextmanager
     def transaction(self):
+        # Threads of this process queue here. Only another process waits on SQLite's busy timeout.
         with self._lock:
-            db = sqlite3.connect(self.path, timeout=self.timeout)
+            db = sqlite3.connect(self.path, timeout=300)
             try:
                 db.execute("BEGIN IMMEDIATE")
                 yield db

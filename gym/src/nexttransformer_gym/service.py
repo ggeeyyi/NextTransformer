@@ -16,6 +16,14 @@ TERMINAL = {"succeeded", "failed", "cancelled", "budget_stopped"}
 REQUIRED_CHECKS = {"construction", "numerical", "causal", "checkpoint", "cost_coverage"}
 
 
+class Uninspected(Exception):
+    """A write transaction needs a cost report that has not been traced. See Service.inspecting."""
+
+    def __init__(self, candidate, profile):
+        super().__init__(candidate["hash"])
+        self.candidate, self.profile = candidate, profile
+
+
 class Service:
     def __init__(self, database, backend, catalog=None, history=None):
         self.store, self.backend = Store(database), backend
@@ -70,68 +78,29 @@ class Service:
         except GymError:
             raise GymError("denied_access", "Invalid session credential.") from None
 
-    def _prewarm_inspection(self, token, operation, params):
-        """Run slow subprocess cost tracing outside the SQLite write lock."""
-        if operation not in {
-            "inspect_cost",
-            "quote_experiment",
-            "validate_candidate",
-            "debug_candidate",
-            "calibrate_candidate",
-        }:
-            return
-        if not isinstance(token, str) or not isinstance(params, dict):
-            return
-        cid, pid = params.get("candidate_id"), params.get("profile_id")
-        if (
-            not isinstance(cid, str)
-            or not isinstance(pid, str)
-            or pid not in self.backend.profiles
-        ):
-            return
-        try:
-            with self.store.read() as db:
-                principal = self.authenticate(db, token)
-                if principal["role"] != "agent":
-                    return
-                sid = principal["session_id"]
-                candidate = self.store.get(db, sid, "candidate", cid)
-                files = self.store.get(db, sid, "package", cid)["files"]
-        except Exception:
-            return
-        profile = self.backend.profiles[pid]
-        if operation != "calibrate_candidate":
-            candidate = {**candidate, "files": files}
-            self.backend.inspect(candidate, profile)
-            return
-        grid = params.get("grid")
-        if not isinstance(grid, list) or not (0 < len(grid) <= 32):
-            return
-        for architecture in grid:
-            if not isinstance(architecture, dict):
-                return
-            try:
-                package = files.copy()
-                proposal = json.loads(package["proposal.json"])
-                proposal["parent_ids"] = [candidate["id"]]
-                package["proposal.json"] = canonical(proposal)
-                package["architecture.json"] = canonical(architecture)
-                out = io.BytesIO()
-                with zipfile.ZipFile(out, "w") as archive:
-                    for name, content in package.items():
-                        archive.writestr(name, content)
-                derived = ingest(out.getvalue())
-            except Exception:
-                return
-            self.backend.inspect(derived, profile)
-
     def call(self, token, operation, params):
         require(
             isinstance(operation, str) and isinstance(params, dict),
             "invalid_request",
             "Invalid operation envelope.",
         )
-        self._prewarm_inspection(token, operation, params)
+        return self.inspecting(self.transact, token, operation, params)
+
+    def inspecting(self, work, *arguments):
+        """Run work, which opens one write transaction, and trace the costs it needs outside of it.
+
+        A trace is a subprocess that may run until the profile's timeout, so it must not hold the database
+        lock. Work that needs a report nobody has traced rolls back and names it; the trace runs here and
+        work starts over. The checks that precede the cost still decide first, so a rejected or replayed
+        request traces nothing.
+        """
+        while True:
+            try:
+                return work(*arguments)
+            except Uninspected as missing:
+                self.backend.inspect(missing.candidate, missing.profile)
+
+    def transact(self, token, operation, params):
         with self.store.transaction() as db:
             principal = self.authenticate(db, token)
             sid, role = principal["session_id"], principal["role"]
@@ -202,7 +171,9 @@ class Service:
         candidate = self.store.get(db, sid, "candidate", candidate_id)
         candidate["files"] = self.store.get(db, sid, "package", candidate_id)["files"]
         profile = self.profile(profile_id)
-        report = self.backend.inspect(candidate, profile)
+        report = self.backend.inspected(candidate, profile)
+        if report is None:
+            raise Uninspected(candidate, profile)
         require(
             report["coverage"] == "complete",
             "incomplete_coverage",
