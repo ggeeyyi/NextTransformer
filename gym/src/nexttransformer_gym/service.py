@@ -16,6 +16,14 @@ TERMINAL = {"succeeded", "failed", "cancelled", "budget_stopped"}
 REQUIRED_CHECKS = {"construction", "numerical", "causal", "checkpoint", "cost_coverage"}
 
 
+class Uninspected(Exception):
+    """A write transaction needs a cost report that has not been traced. See Service.inspecting."""
+
+    def __init__(self, candidate, profile):
+        super().__init__(candidate["hash"])
+        self.candidate, self.profile = candidate, profile
+
+
 class Service:
     def __init__(self, database, backend, catalog=None, history=None):
         self.store, self.backend = Store(database), backend
@@ -76,6 +84,23 @@ class Service:
             "invalid_request",
             "Invalid operation envelope.",
         )
+        return self.inspecting(self.transact, token, operation, params)
+
+    def inspecting(self, work, *arguments):
+        """Run work, which opens one write transaction, and trace the costs it needs outside of it.
+
+        A trace is a subprocess that may run until the profile's timeout, so it must not hold the database
+        lock. Work that needs a report nobody has traced rolls back and names it; the trace runs here and
+        work starts over. The checks that precede the cost still decide first, so a rejected or replayed
+        request traces nothing.
+        """
+        while True:
+            try:
+                return work(*arguments)
+            except Uninspected as missing:
+                self.backend.inspect(missing.candidate, missing.profile)
+
+    def transact(self, token, operation, params):
         with self.store.transaction() as db:
             principal = self.authenticate(db, token)
             sid, role = principal["session_id"], principal["role"]
@@ -146,7 +171,9 @@ class Service:
         candidate = self.store.get(db, sid, "candidate", candidate_id)
         candidate["files"] = self.store.get(db, sid, "package", candidate_id)["files"]
         profile = self.profile(profile_id)
-        report = self.backend.inspect(candidate, profile)
+        report = self.backend.inspected(candidate, profile)
+        if report is None:
+            raise Uninspected(candidate, profile)
         require(
             report["coverage"] == "complete",
             "incomplete_coverage",

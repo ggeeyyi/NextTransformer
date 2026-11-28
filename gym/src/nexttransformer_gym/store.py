@@ -3,6 +3,7 @@
 import contextlib
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from .common import canonical, new_id, require
@@ -12,6 +13,7 @@ class Store:
     def __init__(self, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
+        self._lock = threading.Lock()
         with self.transaction() as db:
             db.executescript("""
               PRAGMA journal_mode=WAL;
@@ -23,16 +25,18 @@ class Store:
 
     @contextlib.contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        # Threads of this process queue here. Only another process waits on SQLite's busy timeout.
+        with self._lock:
+            db = sqlite3.connect(self.path, timeout=300)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.close()
 
     def put(self, db, owner, kind, value):
         value = dict(value)

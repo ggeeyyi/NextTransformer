@@ -7,6 +7,17 @@ from .common import identity, integer, require, new_id
 
 def launch_final_run(service, session_id, submission_id, allocation, idempotency_key):
     """Local controller authority is required to call this entry point."""
+    return service.inspecting(
+        allocate_final_run,
+        service,
+        session_id,
+        submission_id,
+        allocation,
+        idempotency_key,
+    )
+
+
+def allocate_final_run(service, session_id, submission_id, allocation, idempotency_key):
     integer(allocation, 1)
     require(
         isinstance(idempotency_key, str) and bool(idempotency_key),

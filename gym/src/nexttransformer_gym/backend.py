@@ -137,6 +137,7 @@ print(json.dumps({'dependencies': {n:m.version(n) for n in names}, 'python':list
             }
         )
         self.cache = {}
+        self.tracing = threading.Lock()
 
     def bounded_profile(self, profile):
         """Single-device diagnostic view; preserve the operator's final plan."""
@@ -347,36 +348,44 @@ print(json.dumps({'dependencies': {n:m.version(n) for n in names}, 'python':list
             env["TORCHDYNAMO_DISABLE"] = "0"
         return env
 
+    def inspected(self, candidate, profile):
+        """The cost report inspect has already traced, or None. Never starts a trace."""
+        return self.cache.get(identity([candidate["hash"], profile, self.revision]))
+
     def inspect(self, candidate, profile):
         key = identity([candidate["hash"], profile, self.revision])
         if key not in self.cache:
-            request = {"mode": "inspect", "candidate": candidate, "profile": profile}
-            try:
-                result = subprocess.run(
-                    self.worker_command(request),
-                    input=canonical(request) + "\n",
-                    text=True,
-                    capture_output=True,
-                    env=self.environment(),
-                    cwd=self.state_dir,
-                    timeout=profile["timeout_sec"],
-                    check=True,
-                    **self.worker_identity(request),
-                )
-                events = [
-                    json.loads(line[len("GYM_EVENT ") :])
-                    for line in result.stdout.splitlines()
-                    if line.startswith("GYM_EVENT ")
-                ]
-                self.cache[key] = next(
-                    e["value"] for e in events if e["kind"] == "inspection"
-                )
-            except (subprocess.SubprocessError, ValueError, StopIteration):
-                raise GymError(
-                    "incomplete_coverage",
-                    "Trusted shape-only cost audit failed; inspect controller diagnostics.",
-                ) from None
+            # One trace at a time. A request for the same candidate waits here, then finds the report.
+            with self.tracing:
+                if key not in self.cache:
+                    self.cache[key] = self.trace(candidate, profile)
         return self.cache[key]
+
+    def trace(self, candidate, profile):
+        request = {"mode": "inspect", "candidate": candidate, "profile": profile}
+        try:
+            result = subprocess.run(
+                self.worker_command(request),
+                input=canonical(request) + "\n",
+                text=True,
+                capture_output=True,
+                env=self.environment(),
+                cwd=self.state_dir,
+                timeout=profile["timeout_sec"],
+                check=True,
+                **self.worker_identity(request),
+            )
+            events = [
+                json.loads(line[len("GYM_EVENT ") :])
+                for line in result.stdout.splitlines()
+                if line.startswith("GYM_EVENT ")
+            ]
+            return next(e["value"] for e in events if e["kind"] == "inspection")
+        except (subprocess.SubprocessError, ValueError, StopIteration):
+            raise GymError(
+                "incomplete_coverage",
+                "Trusted shape-only cost audit failed; inspect controller diagnostics.",
+            ) from None
 
     def worker_command(self, request):
         if request.get("quote", {}).get("operation") == "official":
