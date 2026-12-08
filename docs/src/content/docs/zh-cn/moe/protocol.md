@@ -54,16 +54,20 @@ description: 两个 MoE 赛道（d768、d1024）的固定契约：Marin recipe�
 
 ## 评测：MoE-CORE
 
-对 14 项中心化准确率取平均，每项等权。所有任务都来自已发表的工作，格式和打分方式也沿用原文。
+**MoE-CORE** 采用两层四能力簇（**STEM**、**Knowledge**、**General**、**Long-context**）的精度加权中心化准确率方案（`centered = (score − chance)/(1 − chance)`，簇内按逆标准误 `u_{d,t} ∝ SE_t^{-1}` 加权）。
 
-| 项 | 来源 / 格式 | 打分 |
-|---|---|---|
-| ARC-E、ARC-C、HellaSwag、PIQA、WinoGrande、CSQA、OBQA、LAMBADA、SQuAD | 稠密赛道固定的 DCLM 题包，用 CORE 的格式和 few-shot 设置（OLMoE / OLMES / OLMo 3 / DataDecide 共用的核心任务） | 选择题取续写平均 loss 最低的选项；短答案要求每个 token 都是贪心 argmax |
-| TriviaQA | DCLM 的 `triviaqa`，3-shot（Signal & Noise 认为它在小模型上信噪比高） | teacher forcing 下的精确匹配 |
-| RULER S-NIAH-1 的 **2,048** 和 **4,096** 两档（算两项） | 按 lm-eval 的 `niah_single_1` 生成，每档 500 题，haystack 按 dolma2 分词定长 | 贪心生成，预测里包含目标值即算对；最多生成 32 个 token（RULER 原文是 128） |
-| FDA、SWDE | Based / JRT 的信息抽取任务，用 lm-eval 的 `fda` / `swde` | 贪心生成到换行（最多 48 个 token），预测包含答案即算对 |
+### 终点 MoE-CORE（11 项，先验 `0.25 / 0.35 / 0.30 / 0.10`，经簇精度 `SE_d^{-1/2}` 阻尼后有效权重 21.1% / 42.7% / 31.1% / 5.1%）
 
-另报 RULER 8,192 长度作外推探针，不计分。
+| 能力簇（先验 → 有效） | 任务 | 来源 / 格式 | 打分 |
+|---|---|---|---|
+| **STEM（25% → 21.1%）** | MMLU-STEM（CF）、ARC-E、ARC-C、SciQ | MMLU 18 个 STEM 学科 5-shot 同科完形选择；DCLM 10-shot ARC-E/C；`allenai/sciq` 0-shot 完形选择 | 选项 UTF-8 每字节交叉熵最低者胜 |
+| **Knowledge（35% → 42.7%）** | TriviaQA、MMLU-NonSTEM（CF）、Jeopardy | TriviaQA 3-shot（含全部 `aliases`）；MMLU 39 个非 STEM 学科 5-shot 同科完形；Jeopardy 10-shot | 生成类贪心解码至换行（≤16 tokens），取 SQuAD 归一化精确匹配；MMLU 按每字节交叉熵 |
+| **General（30% → 31.1%）** | HellaSwag、LAMBADA、PIQA | DCLM 10-shot HellaSwag / PIQA；0-shot LAMBADA | 选择题按每字节交叉熵；LAMBADA 为目标词续写全 token 贪心精确匹配 |
+| **Long-context（10% → 5.1%）** | SWDE | Based / JRT `swde`（1,111 条真实网页长文本抽取，有效样本量 `N_eff = 555`） | 贪心解码至换行（≤48 tokens），按大小写无关子串包含计分 |
+
+### 计划内中间评测 MoE-CORE（6 项）
+
+训练过程中 4 个计划评测步评估覆盖四簇的 6 任务子集（`Mid ⊂ Final`）：**STEM**（`arc_easy`）、**Knowledge**（`triviaqa`）、**General**（`hellaswag`、`lambada_openai`、`piqa`）、**Long-context**（`swde`），按各任务逆标准误 `w_t ∝ SE_t^{-1}` 直接加权。合成针检索 `RULER MK-NIAH-2 @ 4,096` 与 `RULER S-NIAH-1 @ 8,192`、PDF 裸续写 `FDA Doc-F1`（100 文档宏平均 Token-F1）以及 0-shot `WinoGrande` 统一记录在 `probes` 中作诊断探针，不计入主分。所有打分统一裁剪有效词表前 `100,278` 列，超长提示优先丢弃最早 few-shot 样本并保留首 token `<|endoftext|>`，周期性抽样验证在每个验证源上均匀步长抽取 128 行。
 
 ## 吞吐
 
